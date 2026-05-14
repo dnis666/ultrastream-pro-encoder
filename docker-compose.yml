@@ -1,0 +1,45 @@
+services:
+  wasm-builder:
+    build:
+      context: .
+      dockerfile: docker/wasm.Dockerfile
+    volumes:
+      - ./wasm:/app/wasm
+      - ./frontend/lib/wasm-pkg:/app/frontend/lib/wasm-pkg
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      RUST_LOG: info
+      ULTRASTREAM_STORAGE_DIR: /data
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./storage:/data
+
+  encoder:
+    build:
+      context: ./encoder
+    environment:
+      RUST_LOG: info
+      ULTRASTREAM_STORAGE_DIR: /data
+    depends_on:
+      backend:
+        condition: service_started
+    volumes:
+      - ./storage:/data
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8080
+    ports:
+      - "3001:3000"
+    depends_on:
+      wasm-builder:
+        condition: service_completed_successfully
+      backend:
+        condition: service_started
