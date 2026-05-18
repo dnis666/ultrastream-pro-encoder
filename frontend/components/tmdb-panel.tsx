@@ -158,7 +158,7 @@ export function TmdbDetailsPanel({ asset, onUpdated }: { asset?: VideoAsset; onU
   }
 
   return (
-    <aside className="overflow-hidden rounded border border-line bg-panel">
+    <aside className="min-w-0 overflow-hidden rounded border border-line bg-panel">
       <TmdbSearch
         apiKey={apiKey}
         setApiKey={setApiKey}
@@ -391,6 +391,7 @@ export function TmdbSearch({ apiKey, setApiKey, asset, onSelect }: { apiKey: str
             setSelectedTitle(null);
           }}
         />
+        <TmdbResultsDropdown results={open && apiKey && query.trim().length >= 2 ? results : []} loading={open && loading} selectedKey={selectedKey} onSelect={selectResult} />
       </div>
       {selectedTitle ? (
         <div className="inline-flex w-fit items-center gap-2 rounded-full border border-cyan/25 bg-cyan/10 px-3 py-1 text-xs font-bold text-cyan">
@@ -403,19 +404,18 @@ export function TmdbSearch({ apiKey, setApiKey, asset, onSelect }: { apiKey: str
           Auto match: {cleanSuggestion}{match.season ? ` • S${String(match.season).padStart(2, "0")}E${String(match.episode ?? 0).padStart(2, "0")}` : ""}
         </button>
       ) : null}
-        <TmdbResultsDropdown results={open && apiKey && query.trim().length >= 2 ? results : []} loading={open && loading} selectedKey={selectedKey} onSelect={selectResult} />
     </div>
   );
 }
 
 export function TmdbResultsDropdown({ results, loading, selectedKey, onSelect }: { results: TmdbSearchResult[]; loading: boolean; selectedKey: string | null; onSelect: (result: TmdbSearchResult) => void }) {
   if (loading) {
-    return <div className="absolute left-4 right-4 top-[178px] z-20 rounded border border-line bg-slate-950/95 p-3 text-sm text-slate-300 shadow-2xl">Buscando no TMDB...</div>;
+    return <div className="absolute left-0 right-0 top-full z-20 mt-2 rounded border border-line bg-slate-950/95 p-3 text-sm text-slate-300 shadow-2xl">Buscando no TMDB...</div>;
   }
   if (!results.length) return null;
 
   return (
-    <div className="absolute left-4 right-4 top-[178px] z-20 max-h-96 overflow-auto rounded border border-line bg-slate-950/95 p-2 shadow-2xl backdrop-blur">
+    <div className="absolute left-0 right-0 top-full z-20 mt-2 max-h-96 overflow-auto rounded border border-line bg-slate-950/95 p-2 shadow-2xl backdrop-blur">
       {results.map((item) => (
         <button key={`${item.media_type}-${item.id}`} className={`group grid w-full grid-cols-[46px_1fr_auto] gap-3 rounded p-2 text-left transition hover:bg-white/10 ${selectedKey === `${item.media_type}-${item.id}` ? "bg-cyan/10 ring-1 ring-cyan/30" : ""}`} onClick={() => onSelect(item)}>
           <img className="h-16 w-11 rounded object-cover transition group-hover:scale-105" src={poster(item.poster_path, "w92") ?? ""} alt="" />

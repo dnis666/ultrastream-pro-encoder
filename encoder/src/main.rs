@@ -35,6 +35,10 @@ struct VideoAsset {
     profile: CompressionProfile,
     metrics: CompressionMetrics,
     metadata: MediaMetadata,
+    #[serde(default)]
+    playback_ready: bool,
+    #[serde(default)]
+    validation: PlaybackValidation,
     tmdb: Option<TmdbMetadata>,
     created_at: u64,
     updated_at: u64,
@@ -127,6 +131,20 @@ struct MediaMetadata {
     scene_complexity: Option<f32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackValidation {
+    playback_ready: bool,
+    video_codec: Option<String>,
+    pixel_format: Option<String>,
+    audio_codec: Option<String>,
+    sample_rate: Option<u32>,
+    channels: Option<u32>,
+    duration_seconds: Option<f32>,
+    hls_segments: usize,
+    message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TmdbMetadata {
@@ -158,6 +176,10 @@ struct Storage {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EncodingLogEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<u32>,
     #[serde(rename = "type")]
     event_type: String,
     level: String,
@@ -260,11 +282,16 @@ async fn mark_job_failed(storage: &Storage, job_path: &Path, details: &str) -> a
             asset.updated_at = unix_now();
             asset.metrics.estimated_quality = "Encoding failed; inspect worker logs.".to_string();
             write_asset(&asset_path, &asset).await.ok();
-            emit_error(
+            emit_log_context(
                 &storage.logs.join(format!("{}.ndjson", asset.id)),
+                "ERROR",
                 "encoding",
+                0.0,
                 "Encoder job failed",
-                details,
+                Some(details),
+                None,
+                Some(1),
+                Some(&job.id),
             )
             .await
             .ok();
@@ -359,12 +386,17 @@ async fn process_job(storage: &Storage, job_path: &Path) -> anyhow::Result<()> {
     let mut metrics = Vec::new();
     let mut primary_mp4 = None;
 
-    for plan in plans {
+    let total_plans = plans.len().max(1) as f32;
+    let mut attempt_counter = 1_u32;
+
+    for (index, plan) in plans.into_iter().enumerate() {
+        let progress_base = 25.0 + (index as f32 * 55.0 / total_plans);
+        let progress_span = 55.0 / total_plans;
         emit_log(
             &log_path,
             "INFO",
             "encoding",
-            25.0,
+            progress_base,
             &format!("Encoding {}p rendition", plan.height),
             None,
             None,
@@ -379,6 +411,10 @@ async fn process_job(storage: &Storage, job_path: &Path) -> anyhow::Result<()> {
             asset.profile.max_fps,
             asset.metadata.duration_seconds,
             &log_path,
+            &job.id,
+            &mut attempt_counter,
+            progress_base,
+            progress_span,
         )
         .await?;
         emit_log(
@@ -432,6 +468,34 @@ async fn process_job(storage: &Storage, job_path: &Path) -> anyhow::Result<()> {
     .await
     .ok();
 
+    let primary_path = primary_mp4
+        .as_ref()
+        .map(|(_, path)| path.clone())
+        .ok_or_else(|| anyhow!("encoding finished without a primary MP4 output"))?;
+    let validation = validate_playback_output(&primary_path, &hls_dir).await?;
+    if !validation.playback_ready {
+        let message = validation.message.clone();
+        asset.status = JobStatus::Failed;
+        asset.playback_ready = false;
+        asset.validation = validation;
+        asset.updated_at = unix_now();
+        write_asset(&asset_path, &asset).await?;
+        emit_log_context(
+            &log_path,
+            "ERROR",
+            "failed",
+            92.0,
+            &format!("Output invalido: {message}"),
+            Some("Reencode necessario: video H.264 yuv420p e audio AAC 48kHz stereo."),
+            None,
+            None,
+            Some(&job.id),
+        )
+        .await
+        .ok();
+        return Err(anyhow!("Output invalido: {message}"));
+    }
+
     let final_bytes = dir_size(&hls_dir).await?;
     let reduction = if asset.metrics.original_bytes > 0 {
         Some((1.0 - final_bytes as f32 / asset.metrics.original_bytes as f32) * 100.0)
@@ -441,7 +505,9 @@ async fn process_job(storage: &Storage, job_path: &Path) -> anyhow::Result<()> {
     let average_vmaf = average_vmaf(&metrics);
 
     asset.status = JobStatus::Completed;
-    asset.compressed_path = primary_mp4.map(|(_, path)| path.to_string_lossy().to_string());
+    asset.playback_ready = true;
+    asset.validation = validation;
+    asset.compressed_path = Some(primary_path.to_string_lossy().to_string());
     asset.hls_path = Some(master.to_string_lossy().to_string());
     asset.thumbnail_path = Some(
         storage
@@ -491,6 +557,10 @@ async fn encode_with_quality_loop(
     max_fps: Option<f32>,
     duration_seconds: Option<f32>,
     log_path: &Path,
+    job_id: &str,
+    attempt_counter: &mut u32,
+    progress_base: f32,
+    progress_span: f32,
 ) -> anyhow::Result<EncodedRendition> {
     let mut current = plan.clone();
     let mut best = None;
@@ -498,12 +568,30 @@ async fn encode_with_quality_loop(
     // entirely instead of spawning it just to fail with "No such filter".
     let libvmaf = libvmaf_available().await;
 
-    for attempt in 0..3 {
+    for retry_index in 0..3 {
+        let attempt = *attempt_counter;
         let output = out_dir.join(format!(
             "{asset_id}__{}p__{}.mp4",
             current.height,
             codec_slug(current.codec)
         ));
+        let command_preview = ffmpeg_encode_command_preview(input, &output, &current, max_fps);
+        emit_log_context(
+            log_path,
+            "INFO",
+            "encoding",
+            progress_base,
+            &format!(
+                "FFmpeg attempt {attempt}: {}p {:?} CRF {}",
+                current.height, current.codec, current.crf
+            ),
+            Some(&command_preview),
+            None,
+            Some(attempt),
+            Some(job_id),
+        )
+        .await
+        .ok();
         run_ffmpeg_encode(
             input,
             &output,
@@ -511,8 +599,13 @@ async fn encode_with_quality_loop(
             max_fps,
             duration_seconds,
             log_path,
+            progress_base,
+            progress_span,
+            attempt,
+            job_id,
         )
         .await?;
+        *attempt_counter += 1;
 
         // `loop_score` drives the CRF retry decision (always a number).
         // `stored_score` is what we persist in the rendition metric — None when
@@ -542,9 +635,25 @@ async fn encode_with_quality_loop(
             vmaf: stored_score,
             vmaf_method: method,
         });
-        if loop_score >= TARGET_VMAF || current.crf <= minimum_crf(current.codec) || attempt == 2 {
+        if loop_score >= TARGET_VMAF
+            || current.crf <= minimum_crf(current.codec)
+            || retry_index == 2
+        {
             break;
         }
+        emit_log_context(
+            log_path,
+            "WARN",
+            "encoding",
+            progress_base,
+            &format!("VMAF target not reached ({loop_score:.1}); retrying with lower CRF"),
+            None,
+            None,
+            Some(*attempt_counter),
+            Some(job_id),
+        )
+        .await
+        .ok();
         current.crf = current.crf.saturating_sub(2);
     }
 
@@ -562,7 +671,7 @@ async fn libvmaf_available() -> bool {
                 .stdin(Stdio::null())
                 .output()
                 .await;
-            let available = match result {
+            let filter_present = match result {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     stdout.lines().any(|line| {
@@ -577,12 +686,56 @@ async fn libvmaf_available() -> bool {
                     false
                 }
             };
-            if available {
-                info!("ffmpeg has libvmaf filter; VMAF will be measured per rendition");
-            } else {
+            if !filter_present {
                 info!("ffmpeg lacks libvmaf filter; renditions will store vmafScore=null and vmafMethod=perceptual (rebuild the encoder image to enable measurement)");
+                return false;
             }
-            available
+
+            let smoke_log = PathBuf::from("/tmp/ultrastream-vmaf-smoke.json");
+            let _ = fs::remove_file(&smoke_log).await;
+            let filter = format!(
+                "[0:v][1:v]libvmaf=log_fmt=json:log_path={}",
+                smoke_log.display()
+            );
+            let smoke = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=32x32:rate=1:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=32x32:rate=1:duration=1",
+                    "-lavfi",
+                    &filter,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .await;
+
+            match smoke {
+                Ok(output) if output.status.success() => {
+                    info!("ffmpeg libvmaf smoke test passed; VMAF will be measured per rendition");
+                    true
+                }
+                Ok(output) => {
+                    warn!(
+                        stderr = %String::from_utf8_lossy(&output.stderr),
+                        "libvmaf filter is present but the model smoke test failed; using perceptual quality estimates"
+                    );
+                    false
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to run libvmaf smoke test; using perceptual quality estimates");
+                    false
+                }
+            }
         })
         .await
 }
@@ -643,6 +796,120 @@ async fn ffprobe(input: &str) -> anyhow::Result<MediaMetadata> {
     })
 }
 
+async fn validate_playback_output(
+    mp4: &Path,
+    hls_dir: &Path,
+) -> anyhow::Result<PlaybackValidation> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            &mp4.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .context("failed to run ffprobe playback validation")?;
+    if !output.status.success() {
+        return Ok(PlaybackValidation {
+            message: format!(
+                "ffprobe falhou no output final: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            ..Default::default()
+        });
+    }
+
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    let streams = value["streams"].as_array().cloned().unwrap_or_default();
+    let video = streams
+        .iter()
+        .find(|stream| stream["codec_type"].as_str() == Some("video"));
+    let audio = streams
+        .iter()
+        .find(|stream| stream["codec_type"].as_str() == Some("audio"));
+
+    let video_codec = video
+        .and_then(|stream| stream["codec_name"].as_str())
+        .map(str::to_string);
+    let pixel_format = video
+        .and_then(|stream| stream["pix_fmt"].as_str())
+        .map(str::to_string);
+    let audio_codec = audio
+        .and_then(|stream| stream["codec_name"].as_str())
+        .map(str::to_string);
+    let sample_rate = audio
+        .and_then(|stream| stream["sample_rate"].as_str())
+        .and_then(|value| value.parse::<u32>().ok());
+    let channels = audio
+        .and_then(|stream| stream["channels"].as_u64())
+        .map(|value| value as u32);
+    let duration_seconds = value["format"]["duration"]
+        .as_str()
+        .and_then(|value| value.parse::<f32>().ok());
+    let hls_segments = count_hls_segments(hls_dir).await?;
+
+    let mut errors = Vec::new();
+    if video_codec.as_deref() != Some("h264") {
+        errors.push("video nao esta em H.264");
+    }
+    if pixel_format.as_deref() != Some("yuv420p") {
+        errors.push("pixel format nao esta em yuv420p");
+    }
+    if audio.is_some() && audio_codec.as_deref() != Some("aac") {
+        errors.push("audio nao esta em AAC compativel com browser");
+    }
+    if audio.is_some() && sample_rate != Some(48000) {
+        errors.push("sample rate do audio nao esta em 48000 Hz");
+    }
+    if audio.is_some() && channels != Some(2) {
+        errors.push("audio nao esta em stereo 2ch");
+    }
+    if !duration_seconds.is_some_and(|duration| duration > 0.0) {
+        errors.push("duracao invalida");
+    }
+    if hls_segments == 0 {
+        errors.push("nenhum segmento HLS foi gerado");
+    }
+
+    let playback_ready = errors.is_empty();
+    Ok(PlaybackValidation {
+        playback_ready,
+        video_codec,
+        pixel_format,
+        audio_codec,
+        sample_rate,
+        channels,
+        duration_seconds,
+        hls_segments,
+        message: if playback_ready {
+            "Output web-compatible: H.264 yuv420p com audio AAC 48kHz stereo ou sem audio."
+                .to_string()
+        } else {
+            errors.join("; ")
+        },
+    })
+}
+
+async fn count_hls_segments(hls_dir: &Path) -> anyhow::Result<usize> {
+    let mut entries = fs::read_dir(hls_dir).await?;
+    let mut count = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry
+            .path()
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value == "ts")
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 async fn analyze_content(input: &str, metadata: &MediaMetadata) -> anyhow::Result<f32> {
     let output = Command::new("ffmpeg")
         .args([
@@ -679,13 +946,7 @@ fn choose_profile(asset: &VideoAsset) -> CompressionProfile {
     let fps = asset.metadata.fps.unwrap_or(30.0);
     let bitrate = asset.metadata.bitrate.unwrap_or(0);
     let complexity = asset.metadata.scene_complexity.unwrap_or(2.0);
-    let codec = if height >= 2160 || bitrate > 18_000_000 {
-        Codec::Av1
-    } else if height >= 1080 || bitrate > 7_000_000 {
-        Codec::H265
-    } else {
-        Codec::H264
-    };
+    let codec = Codec::H264;
     let crf = base_crf(codec, complexity);
     let preset = if complexity > 5.0 {
         "veryslow"
@@ -742,6 +1003,10 @@ async fn run_ffmpeg_encode(
     max_fps: Option<f32>,
     duration_seconds: Option<f32>,
     log_path: &Path,
+    progress_base: f32,
+    progress_span: f32,
+    attempt: u32,
+    job_id: &str,
 ) -> anyhow::Result<()> {
     let mut args = vec![
         "-y".to_string(),
@@ -750,7 +1015,7 @@ async fn run_ffmpeg_encode(
         "-map".to_string(),
         "0:v:0".to_string(),
         "-map".to_string(),
-        "0:a?".to_string(),
+        "0:a:0?".to_string(),
         "-nostats".to_string(),
     ];
     match plan.codec {
@@ -761,6 +1026,12 @@ async fn run_ffmpeg_encode(
             plan.preset.clone(),
             "-crf".into(),
             plan.crf.to_string(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-profile:v".into(),
+            "high".into(),
+            "-level".into(),
+            "4.1".into(),
             "-g".into(),
             "48".into(),
             "-keyint_min".into(),
@@ -833,6 +1104,10 @@ async fn run_ffmpeg_encode(
         "aac".into(),
         "-b:a".into(),
         "128k".into(),
+        "-ac".into(),
+        "2".into(),
+        "-ar".into(),
+        "48000".into(),
         "-movflags".into(),
         "+faststart".into(),
         "-map_metadata".into(),
@@ -843,7 +1118,46 @@ async fn run_ffmpeg_encode(
         "pipe:1".into(),
         output.to_string_lossy().to_string(),
     ]);
-    run_ffmpeg_progress("ffmpeg", &args, log_path, "encoding", duration_seconds).await
+    run_ffmpeg_progress(
+        "ffmpeg",
+        &args,
+        log_path,
+        "encoding",
+        duration_seconds,
+        progress_base,
+        progress_span,
+        attempt,
+        job_id,
+    )
+    .await
+}
+
+fn ffmpeg_encode_command_preview(
+    input: &str,
+    output: &Path,
+    plan: &RenditionPlan,
+    max_fps: Option<f32>,
+) -> String {
+    let fps = max_fps
+        .map(|value| format!(",fps={value}"))
+        .unwrap_or_default();
+    format!(
+        "ffmpeg -y -i '{}' -map 0:v:0 -map 0:a:0? -c:v {} -crf {} -pix_fmt yuv420p -profile:v high -level 4.1 -vf scale=-2:{}{} -c:a aac -b:a 128k -ac 2 -ar 48000 -movflags +faststart -map_metadata -1 '{}'",
+        input,
+        codec_encoder(plan.codec),
+        plan.crf,
+        plan.height,
+        fps,
+        output.display()
+    )
+}
+
+fn codec_encoder(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "libx264",
+        Codec::H265 => "libx265",
+        Codec::Av1 => "libaom-av1",
+    }
 }
 
 async fn calculate_vmaf(
@@ -890,14 +1204,28 @@ async fn package_hls(
             "-y".into(),
             "-i".into(),
             input.to_string_lossy().to_string(),
-            "-c".into(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "0:a:0?".into(),
+            "-c:v".into(),
             "copy".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "128k".into(),
+            "-ac".into(),
+            "2".into(),
+            "-ar".into(),
+            "48000".into(),
             "-hls_time".into(),
-            "4".into(),
+            "6".into(),
             "-hls_playlist_type".into(),
             "vod".into(),
             "-hls_flags".into(),
             "independent_segments".into(),
+            "-hls_segment_type".into(),
+            "mpegts".into(),
             "-hls_segment_filename".into(),
             segment.to_string_lossy().to_string(),
             playlist.to_string_lossy().to_string(),
@@ -970,6 +1298,10 @@ async fn run_ffmpeg_progress(
     log_path: &Path,
     stage: &str,
     duration_seconds: Option<f32>,
+    progress_base: f32,
+    progress_span: f32,
+    attempt: u32,
+    job_id: &str,
 ) -> anyhow::Result<()> {
     let mut child = Command::new(program)
         .args(args)
@@ -988,6 +1320,7 @@ async fn run_ffmpeg_progress(
     let mut stderr = BufReader::new(stderr).lines();
     let mut fields = HashMap::new();
     let mut stderr_tail = VecDeque::new();
+    let mut max_progress = progress_base;
 
     loop {
         tokio::select! {
@@ -997,7 +1330,19 @@ async fn run_ffmpeg_progress(
                         if let Some((key, value)) = line.split_once('=') {
                             fields.insert(key.to_string(), value.to_string());
                             if key == "progress" {
-                                emit_progress_event(log_path, stage, &fields, duration_seconds).await.ok();
+                                emit_progress_event(
+                                    log_path,
+                                    stage,
+                                    &fields,
+                                    duration_seconds,
+                                    progress_base,
+                                    progress_span,
+                                    &mut max_progress,
+                                    attempt,
+                                    job_id,
+                                )
+                                .await
+                                .ok();
                                 fields.clear();
                             }
                         }
@@ -1013,7 +1358,19 @@ async fn run_ffmpeg_progress(
                             stderr_tail.pop_front();
                         }
                         let level = ffmpeg_line_level(&line);
-                        emit_log(log_path, level, stage, 0.0, &line, None, None).await.ok();
+                        emit_log_context(
+                            log_path,
+                            level,
+                            stage,
+                            max_progress,
+                            &line,
+                            None,
+                            None,
+                            Some(attempt),
+                            Some(job_id),
+                        )
+                        .await
+                        .ok();
                     }
                 }
             }
@@ -1029,6 +1386,9 @@ async fn run_ffmpeg_progress(
             stage,
             &format!("{program} exited with status {status}"),
             &stderr_tail.into_iter().collect::<Vec<_>>().join("\n"),
+            attempt,
+            job_id,
+            max_progress,
         )
         .await
         .ok();
@@ -1041,15 +1401,22 @@ async fn emit_progress_event(
     stage: &str,
     fields: &HashMap<String, String>,
     duration_seconds: Option<f32>,
+    progress_base: f32,
+    progress_span: f32,
+    max_progress: &mut f32,
+    attempt: u32,
+    job_id: &str,
 ) -> anyhow::Result<()> {
     let time = fields.get("out_time").or_else(|| fields.get("out_time_us"));
     let encoded_seconds = time.and_then(|value| parse_ffmpeg_time(value));
     let progress = match (encoded_seconds, duration_seconds) {
-        (Some(done), Some(total)) if total > 0.0 => {
-            (25.0 + (done / total) * 55.0).clamp(25.0, 80.0)
-        }
-        _ => 30.0,
+        (Some(done), Some(total)) if total > 0.0 => (progress_base
+            + (done / total) * progress_span)
+            .clamp(progress_base, progress_base + progress_span),
+        _ => progress_base,
     };
+    let progress = progress.max(*max_progress);
+    *max_progress = progress;
     let message = format!(
         "frame={} fps={} time={} bitrate={} speed={}",
         fields.get("frame").map(String::as_str).unwrap_or("-"),
@@ -1058,7 +1425,7 @@ async fn emit_progress_event(
         fields.get("bitrate").map(String::as_str).unwrap_or("-"),
         fields.get("speed").map(String::as_str).unwrap_or("-"),
     );
-    emit_log(
+    emit_log_context(
         log_path,
         "INFO",
         stage,
@@ -1066,6 +1433,8 @@ async fn emit_progress_event(
         &message,
         None,
         Some(fields.clone()),
+        Some(attempt),
+        Some(job_id),
     )
     .await
 }
@@ -1079,8 +1448,27 @@ async fn emit_log(
     details: Option<&str>,
     fields: Option<HashMap<String, String>>,
 ) -> anyhow::Result<()> {
+    emit_log_context(
+        log_path, level, stage, progress, message, details, fields, None, None,
+    )
+    .await
+}
+
+async fn emit_log_context(
+    log_path: &Path,
+    level: &str,
+    stage: &str,
+    progress: f32,
+    message: &str,
+    details: Option<&str>,
+    fields: Option<HashMap<String, String>>,
+    attempt: Option<u32>,
+    job_id: Option<&str>,
+) -> anyhow::Result<()> {
     let event_type = if level == "ERROR" { "error" } else { "log" };
     let event = EncodingLogEvent {
+        job_id: job_id.map(str::to_string),
+        attempt,
         event_type: event_type.to_string(),
         level: level.to_string(),
         progress,
@@ -1122,8 +1510,22 @@ async fn emit_error(
     stage: &str,
     message: &str,
     details: &str,
+    attempt: u32,
+    job_id: &str,
+    progress: f32,
 ) -> anyhow::Result<()> {
-    emit_log(log_path, "ERROR", stage, 0.0, message, Some(details), None).await
+    emit_log_context(
+        log_path,
+        "ERROR",
+        stage,
+        progress,
+        message,
+        Some(details),
+        None,
+        Some(attempt),
+        Some(job_id),
+    )
+    .await
 }
 
 fn ffmpeg_line_level(line: &str) -> &'static str {

@@ -36,6 +36,18 @@ export type VideoAsset = {
     durationSeconds: number | null;
     sceneComplexity: number | null;
   };
+  playbackReady?: boolean;
+  validation?: {
+    playbackReady: boolean;
+    videoCodec: string | null;
+    pixelFormat: string | null;
+    audioCodec: string | null;
+    sampleRate: number | null;
+    channels: number | null;
+    durationSeconds: number | null;
+    hlsSegments: number;
+    message: string;
+  };
   tmdb: {
     tmdbId: string;
     mediaType?: string | null;
@@ -65,6 +77,8 @@ export type VideoAsset = {
     episodeOverview?: string | null;
     episodeStillUrl?: string | null;
   } | null;
+  createdAt: number;
+  updatedAt: number;
 };
 
 export type TmdbCredit = {
@@ -103,6 +117,8 @@ export type RenditionMetric = {
 };
 
 export type EncodingLogEvent = {
+  jobId?: string | null;
+  attempt?: number | null;
   type?: "log" | "error" | string;
   level?: "INFO" | "WARN" | "ERROR" | string;
   progress: number;
@@ -115,6 +131,23 @@ export type EncodingLogEvent = {
   details?: string | null;
   timestamp?: string | null;
   createdAt?: number;
+};
+
+export type JobDebug = {
+  jobId: string;
+  assetId: string;
+  status: string;
+  stage: string;
+  attempts: Array<{
+    attempt: number;
+    status: string;
+    progressAtFailure: number | null;
+    ffmpegCommand: string | null;
+    exitCode: number | null;
+    stderrTail: string;
+    startedAt: string | null;
+    finishedAt: string | null;
+  }>;
 };
 
 export const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
@@ -161,6 +194,12 @@ export async function fetchEncodingHistory(videoId: string): Promise<EncodingLog
 export async function fetchEncodingErrors(videoId: string): Promise<EncodingLogEvent[]> {
   const response = await fetch(`${apiUrl}/api/encoding/${videoId}/errors`, { cache: "no-store" });
   if (!response.ok) return [];
+  return response.json();
+}
+
+export async function fetchJobDebug(jobOrAssetId: string): Promise<JobDebug | null> {
+  const response = await fetch(`${apiUrl}/api/jobs/${jobOrAssetId}/debug`, { cache: "no-store" });
+  if (!response.ok) return null;
   return response.json();
 }
 

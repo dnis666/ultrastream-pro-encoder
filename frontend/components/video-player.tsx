@@ -1,14 +1,18 @@
 "use client";
 
-import { AlertTriangle, Copy, Maximize, Pause, Play, RefreshCw, Volume2 } from "lucide-react";
+import { apiUrl } from "@/lib/api";
+import { AlertTriangle, Copy, Maximize, Pause, Play, RefreshCw, Terminal, Volume2 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type VideoPlayerProps = {
+  assetId?: string;
   src: string;
   hlsSrc?: string | null;
   poster?: string;
   title: string;
   renditions?: { height: number; bitrateKbps: number; codec: string }[];
+  onReprocess?: () => void;
+  onViewLogs?: () => void;
 };
 
 type PlayerDebug = {
@@ -25,7 +29,7 @@ type PlayerDebug = {
   details?: string;
 };
 
-function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: VideoPlayerProps) {
+function VideoPlayerComponent({ assetId, src, hlsSrc, poster, title, renditions = [], onReprocess, onViewLogs }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsDestroyRef = useRef<(() => void) | null>(null);
   const attachedSourceRef = useRef<string | null>(null);
@@ -38,6 +42,7 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
   const [debug, setDebug] = useState<PlayerDebug | null>(null);
   const [debugLog, setDebugLog] = useState<PlayerDebug[]>([]);
   const [playbackError, setPlaybackError] = useState<PlayerDebug | null>(null);
+  const retryCountRef = useRef(0);
   const tracks = useMemo(() => ["Português", "English", "Off"], []);
   const selectedSource = useMemo(() => hlsSrc ?? src, [hlsSrc, src]);
 
@@ -60,9 +65,12 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
     console.info("[PLAYER]", item);
     setDebug(item);
     setDebugLog((current) => [...current, item].slice(-80));
-    if (eventName === "error") setPlaybackError(item);
+    if (eventName === "error") {
+      setPlaybackError(item);
+      if (assetId) void reportPlayerError(assetId, item);
+    }
     return item;
-  }, [selectedSource]);
+  }, [assetId, selectedSource]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -92,7 +100,10 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
         });
         hls.on(Hls.Events.ERROR, (_event, data) => {
           captureDebug("hls-error", `${data.type}:${data.details}${data.fatal ? " fatal" : ""}`);
-          if (data.fatal) setPlaybackError(captureDebug("error", `${data.type}:${data.details}`));
+          if (data.fatal) {
+            const item = captureDebug("error", `${data.type}:${data.details}`);
+            if (item) setPlaybackError(item);
+          }
         });
         hls.loadSource(hlsSrc);
         hls.attachMedia(video);
@@ -105,8 +116,10 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
 
     captureDebug("source-attached", `wasPlaying=${wasPlaying} currentTime=${currentTime.toFixed(2)}`);
     return () => {
-      hlsDestroyRef.current?.();
-      hlsDestroyRef.current = null;
+    hlsDestroyRef.current?.();
+    hlsDestroyRef.current = null;
+    retryCountRef.current = 0;
+    setPlaybackError(null);
     };
   }, [captureDebug, hlsSrc, selectedSource]);
 
@@ -174,6 +187,11 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
   function retryPlayback() {
     const video = videoRef.current;
     if (!video) return;
+    if (retryCountRef.current >= 1 || video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+      captureDebug("retry-blocked", "max retry reached or unsupported media config");
+      return;
+    }
+    retryCountRef.current += 1;
     setPlaybackError(null);
     const time = video.currentTime;
     video.load();
@@ -187,7 +205,7 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
       <div className="relative aspect-video bg-black">
         <video
           ref={videoRef}
-          className="h-full w-full object-cover"
+          className="h-full w-full object-contain"
           poster={poster}
           playsInline
           preload="metadata"
@@ -197,12 +215,27 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
           <div className="absolute inset-0 z-10 grid place-items-center bg-black/70 p-5">
             <div className="max-w-lg rounded border border-red-400/30 bg-slate-950/95 p-5 text-red-50 shadow-2xl">
               <p className="flex items-center gap-2 text-lg font-black"><AlertTriangle className="h-5 w-5" /> Playback error detected</p>
-              <p className="mt-2 text-sm text-red-100/80">{playbackError.details ?? playbackError.event}</p>
+              <p className="mt-2 text-sm text-red-100/80">{playbackErrorMessage(playbackError)}</p>
+              <pre className="mt-3 max-h-28 overflow-auto rounded bg-black/45 p-3 font-mono text-[11px] leading-5 text-red-100/80">
+                {formatDebug(playbackError)}
+              </pre>
               <div className="mt-4 flex flex-wrap gap-2">
-                <button className="inline-flex items-center gap-2 rounded bg-red-500 px-3 py-2 text-sm font-black text-white" onClick={retryPlayback}>
+                <button className="inline-flex items-center gap-2 rounded bg-red-500 px-3 py-2 text-sm font-black text-white disabled:cursor-not-allowed disabled:opacity-50" onClick={retryPlayback} disabled={retryCountRef.current >= 1 || playbackError.details?.includes("code=4")}>
                   <RefreshCw className="h-4 w-4" />
                   Retry
                 </button>
+                {onReprocess ? (
+                  <button className="inline-flex items-center gap-2 rounded bg-white px-3 py-2 text-sm font-black text-black" onClick={onReprocess}>
+                    <RefreshCw className="h-4 w-4" />
+                    Reprocessar video
+                  </button>
+                ) : null}
+                {onViewLogs ? (
+                  <button className="inline-flex items-center gap-2 rounded border border-red-300/30 px-3 py-2 text-sm font-bold text-red-100" onClick={onViewLogs}>
+                    <Terminal className="h-4 w-4" />
+                    Ver logs
+                  </button>
+                ) : null}
                 <button className="inline-flex items-center gap-2 rounded border border-red-300/30 px-3 py-2 text-sm font-bold text-red-100" onClick={() => void copyLogs()}>
                   <Copy className="h-4 w-4" />
                   Copiar logs
@@ -261,6 +294,7 @@ function VideoPlayerComponent({ src, hlsSrc, poster, title, renditions = [] }: V
 export const VideoPlayer = memo(VideoPlayerComponent, (prev, next) => (
   prev.src === next.src &&
   prev.hlsSrc === next.hlsSrc &&
+  prev.assetId === next.assetId &&
   prev.poster === next.poster &&
   prev.title === next.title &&
   prev.renditions?.length === next.renditions?.length
@@ -323,4 +357,33 @@ function mediaError(video: HTMLVideoElement) {
 
 function formatDebug(item: PlayerDebug) {
   return `[PLAYER:${item.event}] time=${item.time.toFixed(2)} duration=${item.duration.toFixed(2)} buffered=${item.buffered || "-"} network=${item.networkState} ready=${item.readyState} dropped=${item.droppedFrames ?? "-"} src=${item.src}${item.details ? ` details=${item.details}` : ""}`;
+}
+
+function playbackErrorMessage(item: PlayerDebug) {
+  if (item.details?.includes("code=4") || item.details?.toLowerCase().includes("not_supported")) {
+    return "Este video foi gerado com audio ou codec incompativel com o navegador. Reencode necessario para H.264 + AAC 48kHz stereo.";
+  }
+  return item.details ?? item.event;
+}
+
+async function reportPlayerError(assetId: string, item: PlayerDebug) {
+  const code = item.details?.match(/code=(\d+)/)?.[1];
+  await fetch(`${apiUrl}/api/player-errors`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      assetId,
+      type: "player_error",
+      code: code ? Number(code) : null,
+      message: item.details ?? item.event,
+      probableCause: code === "4" ? "Unsupported audio codec or media configuration" : "Playback pipeline error",
+      solution: "Reencode audio to AAC 48kHz stereo and video to H.264 yuv420p",
+      src: item.src,
+      currentTime: item.time,
+      duration: item.duration,
+      readyState: item.readyState,
+      networkState: item.networkState,
+      at: item.at,
+    }),
+  }).catch(() => undefined);
 }

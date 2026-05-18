@@ -60,6 +60,10 @@ struct VideoAsset {
     profile: CompressionProfile,
     metrics: CompressionMetrics,
     metadata: MediaMetadata,
+    #[serde(default)]
+    playback_ready: bool,
+    #[serde(default)]
+    validation: PlaybackValidation,
     tmdb: Option<TmdbMetadata>,
     created_at: u64,
     updated_at: u64,
@@ -148,6 +152,20 @@ struct MediaMetadata {
     bitrate: Option<u64>,
     duration_seconds: Option<f32>,
     scene_complexity: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackValidation {
+    playback_ready: bool,
+    video_codec: Option<String>,
+    pixel_format: Option<String>,
+    audio_codec: Option<String>,
+    sample_rate: Option<u32>,
+    channels: Option<u32>,
+    duration_seconds: Option<f32>,
+    hls_segments: usize,
+    message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +260,24 @@ struct CompressionJob {
     created_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerErrorReport {
+    asset_id: String,
+    #[serde(rename = "type")]
+    event_type: String,
+    code: Option<u32>,
+    message: String,
+    probable_cause: String,
+    solution: String,
+    src: String,
+    current_time: Option<f32>,
+    duration: Option<f32>,
+    ready_state: Option<u32>,
+    network_state: Option<u32>,
+    at: Option<String>,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -264,6 +300,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/videos", get(list_videos))
         .route("/api/upload", post(upload_video))
+        .route("/api/player-errors", post(player_error))
         .route("/api/videos/:id", post(retry_video).delete(delete_video))
         .route(
             "/api/videos/:id/tmdb",
@@ -272,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/encoding/:id/logs", get(encoding_logs))
         .route("/api/encoding/:id/history", get(encoding_history))
         .route("/api/encoding/:id/errors", get(encoding_errors))
+        .route("/api/jobs/:id/debug", get(job_debug))
         .route("/api/hls/:id/*path", get(stream_hls_file))
         .route("/api/stream/:id/:variant", get(stream_video))
         .with_state(state)
@@ -446,6 +484,11 @@ async fn upload_video(
                 duration_seconds: None,
                 scene_complexity: None,
             },
+            playback_ready: false,
+            validation: PlaybackValidation {
+                message: "Aguardando validacao de compatibilidade web.".to_string(),
+                ..Default::default()
+            },
             tmdb: None,
             created_at: now,
             updated_at: now,
@@ -492,6 +535,11 @@ async fn retry_video(
     asset.compressed_path = None;
     asset.hls_path = None;
     asset.thumbnail_path = None;
+    asset.playback_ready = false;
+    asset.validation = PlaybackValidation {
+        message: "Reprocessamento solicitado para compatibilidade web.".to_string(),
+        ..Default::default()
+    };
     asset.metrics.compressed_bytes = None;
     asset.metrics.reduction_percent = None;
     asset.metrics.compression_seconds = None;
@@ -511,6 +559,49 @@ async fn retry_video(
     };
     write_json(&state.storage.jobs.join(format!("{}.json", job.id)), &job).await?;
     Ok(Json(asset))
+}
+
+async fn player_error(
+    State(state): State<AppState>,
+    Json(payload): Json<PlayerErrorReport>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let path = state
+        .storage
+        .logs
+        .join(format!("{}.ndjson", payload.asset_id));
+    let event = serde_json::json!({
+        "type": payload.event_type,
+        "level": "ERROR",
+        "stage": "playback",
+        "progress": 0,
+        "message": payload.message,
+        "details": {
+            "code": payload.code,
+            "probableCause": payload.probable_cause,
+            "solution": payload.solution,
+            "src": payload.src,
+            "currentTime": payload.current_time,
+            "duration": payload.duration,
+            "readyState": payload.ready_state,
+            "networkState": payload.network_state,
+            "reportedAt": payload.at,
+        },
+        "timestamp": unix_now().to_string(),
+        "createdAt": unix_now(),
+    });
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    file.write_all(serde_json::to_string(&event).unwrap().as_bytes())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    file.write_all(b"\n")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn remove_tmdb(
@@ -569,6 +660,177 @@ async fn encoding_errors(
         errors = errors.split_off(errors.len() - 50);
     }
     Ok(Json(errors))
+}
+
+async fn job_debug(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let (asset_id, asset) = find_asset_for_debug(&state.storage, &id).await?;
+    let log_path = state.storage.logs.join(format!("{asset_id}.ndjson"));
+    let events = read_log_events(&log_path).await;
+    let latest = events.last();
+    let mut attempts = serde_json::Map::new();
+
+    for event in &events {
+        let attempt = event
+            .get("attempt")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1)
+            .to_string();
+        let entry = attempts.entry(attempt.clone()).or_insert_with(|| {
+            serde_json::json!({
+                "attempt": attempt.parse::<u64>().unwrap_or(1),
+                "status": "running",
+                "progressAtFailure": null,
+                "ffmpegCommand": null,
+                "exitCode": null,
+                "stderrTail": "",
+                "startedAt": event.get("timestamp").cloned().unwrap_or(serde_json::Value::Null),
+                "finishedAt": null
+            })
+        });
+        if let Some(object) = entry.as_object_mut() {
+            object.insert(
+                "finishedAt".to_string(),
+                event
+                    .get("timestamp")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            if event
+                .get("message")
+                .and_then(|value| value.as_str())
+                .is_some_and(|message| message.starts_with("FFmpeg attempt"))
+            {
+                object.insert(
+                    "ffmpegCommand".to_string(),
+                    event
+                        .get("details")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            let is_error = event
+                .get("level")
+                .and_then(|value| value.as_str())
+                .is_some_and(|level| level == "ERROR")
+                || event
+                    .get("type")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|kind| kind == "error");
+            if is_error {
+                object.insert("status".to_string(), serde_json::json!("error"));
+                object.insert(
+                    "progressAtFailure".to_string(),
+                    event
+                        .get("progress")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                let tail = [
+                    object
+                        .get("stderrTail")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or(""),
+                    event
+                        .get("message")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or(""),
+                    event
+                        .get("details")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or(""),
+                ]
+                .into_iter()
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+                object.insert("stderrTail".to_string(), serde_json::json!(tail));
+            }
+        }
+    }
+
+    let status = latest
+        .and_then(|event| event.get("stage"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(match asset.status {
+            JobStatus::Failed => "failed",
+            JobStatus::Completed => "completed",
+            JobStatus::Encoding => "encoding",
+            JobStatus::Analyzing => "analyzing",
+            JobStatus::Queued => "queued",
+        });
+    if status == "completed" {
+        for value in attempts.values_mut() {
+            if value
+                .get("status")
+                .and_then(|item| item.as_str())
+                .is_some_and(|item| item == "running")
+            {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("status".to_string(), serde_json::json!("success"));
+                }
+            }
+        }
+    }
+    let debug = serde_json::json!({
+        "jobId": id,
+        "assetId": asset_id,
+        "status": status,
+        "stage": status,
+        "originalPath": asset.original_path,
+        "outputPath": asset.compressed_path,
+        "hlsPath": asset.hls_path,
+        "durationSeconds": asset.metadata.duration_seconds,
+        "codec": asset.profile.codec,
+        "originalBytes": asset.metrics.original_bytes,
+        "compressedBytes": asset.metrics.compressed_bytes,
+        "attempts": attempts.into_values().collect::<Vec<_>>(),
+        "eventsTail": events.into_iter().rev().take(80).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>()
+    });
+    Ok(Json(debug))
+}
+
+async fn find_asset_for_debug(
+    storage: &StoragePaths,
+    id: &str,
+) -> Result<(String, VideoAsset), StatusCode> {
+    if let Ok(asset) = read_asset(&storage.metadata.join(format!("{id}.json"))).await {
+        return Ok((id.to_string(), asset));
+    }
+
+    let mut entries = fs::read_dir(&storage.jobs)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        let path = entry.path();
+        let Ok(bytes) = fs::read(&path).await else {
+            continue;
+        };
+        let Ok(job) = serde_json::from_slice::<CompressionJob>(&bytes) else {
+            continue;
+        };
+        if job.id == id {
+            let asset = read_asset(FsPath::new(&job.asset_metadata_path)).await?;
+            return Ok((job.asset_id, asset));
+        }
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+async fn read_log_events(path: &FsPath) -> Vec<serde_json::Value> {
+    let Ok(bytes) = fs::read(path).await else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect()
 }
 
 async fn encoding_logs(
@@ -683,6 +945,7 @@ async fn stream_file(
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let has_range = range_header.is_some();
     let (start, end) = byte_range(headers.get(header::RANGE), total)?;
     let len = end - start + 1;
     file.seek(SeekFrom::Start(start))
@@ -691,10 +954,10 @@ async fn stream_file(
 
     let stream = ReaderStream::new(file.take(len));
     let mut response = Response::new(Body::from_stream(stream));
-    *response.status_mut() = if start == 0 && end == total - 1 {
-        StatusCode::OK
-    } else {
+    *response.status_mut() = if has_range {
         StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
     };
 
     let headers = response.headers_mut();
@@ -707,10 +970,12 @@ async fn stream_file(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&len.to_string()).unwrap(),
     );
-    headers.insert(
-        header::CONTENT_RANGE,
-        HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap(),
-    );
+    if has_range {
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap(),
+        );
+    }
 
     info!(
         asset_id = asset_id.unwrap_or("-"),
